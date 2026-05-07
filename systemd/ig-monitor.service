@@ -4,10 +4,10 @@ After=network.target
 
 [Service]
 Type=simple
-User=igmonitor
-WorkingDirectory=/opt/instagram-discord-monitor
-Environment="PATH=/opt/instagram-discord-monitor/venv/bin"
-ExecStart=/opt/instagram-discord-monitor/venv/bin/python -m app.main run
+User=alex
+WorkingDirectory=/home/alex/gramBot
+Environment="PATH=/home/alex/gramBot/venv/bin"
+ExecStart=/home/alex/gramBot/venv/bin/python -m app.main run
 Restart=on-failure
 RestartSec=10
 

@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from app.embed_builder import build_embed, _format_caption, MAX_CAPTION_LENGTH
+from app.embed_builder import build_embeds, _format_caption, MAX_CAPTION_LENGTH
 from app.models import InstagramPost
 
 
@@ -41,7 +41,8 @@ class TestBuildEmbed:
 
     def test_embed_structure(self) -> None:
         post = self._make_post()
-        payload = build_embed(post)
+        payloads = build_embeds(post)
+        payload = payloads[0]
         assert payload["content"] is None
         assert len(payload["embeds"]) == 1
         embed = payload["embeds"][0]
@@ -53,30 +54,36 @@ class TestBuildEmbed:
 
     def test_embed_timestamp(self) -> None:
         post = self._make_post()
-        payload = build_embed(post)
+        payloads = build_embeds(post)
+        payload = payloads[0]
         assert "timestamp" in payload["embeds"][0]
 
     def test_embed_no_timestamp_when_none(self) -> None:
         post = self._make_post(taken_at=None)
-        payload = build_embed(post)
+        payloads = build_embeds(post)
+        payload = payloads[0]
         assert "timestamp" not in payload["embeds"][0]
 
-    def test_embed_thumbnail(self) -> None:
+    def test_embed_image(self) -> None:
         post = self._make_post(thumbnail_url="https://example.com/thumb.jpg")
-        payload = build_embed(post)
-        assert payload["embeds"][0]["thumbnail"]["url"] == "https://example.com/thumb.jpg"
+        payloads = build_embeds(post)
+        payload = payloads[0]
+        assert payload["embeds"][0]["image"]["url"] == "https://example.com/thumb.jpg"
 
-    def test_embed_no_thumbnail_when_none(self) -> None:
+    def test_embed_no_image_when_none(self) -> None:
         post = self._make_post(thumbnail_url=None)
-        payload = build_embed(post)
-        assert "thumbnail" not in payload["embeds"][0]
+        payloads = build_embeds(post)
+        payload = payloads[0]
+        assert "image" not in payload["embeds"][0]
 
     def test_embed_media_type_in_footer(self) -> None:
         post = self._make_post(media_type="video", is_video=True)
-        payload = build_embed(post)
+        payloads = build_embeds(post)
+        payload = payloads[0]
         assert "video" in payload["embeds"][0]["footer"]["text"]
 
     def test_embed_caption_none(self) -> None:
         post = self._make_post(caption=None)
-        payload = build_embed(post)
+        payloads = build_embeds(post)
+        payload = payloads[0]
         assert "description" not in payload["embeds"][0]

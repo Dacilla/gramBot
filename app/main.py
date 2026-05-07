@@ -34,7 +34,7 @@ def _cmd_add_profile(username: str, baseline_latest: bool = False) -> None:
     baseline = None
     if baseline_latest:
         client = InstagramClient()
-        posts = client.fetch_latest_posts(username, count=1)
+        posts = asyncio.run(client.fetch_latest_posts(username, count=1))
         if posts:
             baseline = posts[0].shortcode
             logger.info("Baseline set to %s", baseline)
@@ -67,8 +67,8 @@ def _cmd_preview(username: str, target: str = "test") -> None:
         logger.error("Preview failed for @%s -> %s", username, target)
 
 
-def _cmd_check_once() -> None:
-    results = asyncio.run(check_all_profiles())
+def _cmd_check_once(target: str = "main") -> None:
+    results = asyncio.run(check_all_profiles(target=target))
     for user, status in results.items():
         print(f"  @{user}: {status}")
 
@@ -138,7 +138,9 @@ def main() -> None:
     preview_p.add_argument("--target", default="test", choices=("main", "test"),
                            help="Webhook target (default: test)")
 
-    sub.add_parser("check-once", help="Run a single check cycle")
+    check_p = sub.add_parser("check-once", help="Run a single check cycle")
+    check_p.add_argument("--target", default="main", choices=("main", "test"),
+                         help="Webhook target (default: main)")
     sub.add_parser("run", help="Run the monitor in a continuous loop")
 
     rm_p = sub.add_parser("remove-profile", help="Remove a profile")
@@ -165,7 +167,7 @@ def main() -> None:
     elif args.command == "preview":
         _cmd_preview(args.username, target=args.target)
     elif args.command == "check-once":
-        _cmd_check_once()
+        _cmd_check_once(target=args.target)
     elif args.command == "run":
         _cmd_run()
     elif args.command == "remove-profile":

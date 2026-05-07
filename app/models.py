@@ -47,6 +47,8 @@ class InstagramPost:
     media_type: Optional[str] = None
     thumbnail_url: Optional[str] = None
     is_video: bool = False
+    video_url: Optional[str] = None
+    children: Optional[list[dict]] = None
 
 
 @dataclass

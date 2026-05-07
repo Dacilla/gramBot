@@ -12,14 +12,14 @@ from .db import (
     get_pending_notifications,
 )
 from .instagram_client import InstagramClient
-from .models import InstagramPost, StoredPost
-from .embed_builder import build_embed
+from .models import InstagramPost, MonitoredProfile, StoredPost
+from .embed_builder import build_embeds
 from .discord_webhook import send_webhook
 
 logger = logging.getLogger("igmonitor.monitor")
 
 
-async def check_all_profiles() -> dict:
+async def check_all_profiles(target: str = "main") -> dict:
     settings = get_settings()
     profiles = get_enabled_profiles()
     max_posts = settings.max_posts_per_profile_check
@@ -36,7 +36,9 @@ async def check_all_profiles() -> dict:
     for profile in profiles:
         username = profile.username
         try:
-            new_posts = await _check_profile(client, username, max_posts, max_notif)
+            new_posts = await _check_profile(
+                client, profile, max_posts, max_notif, target=target
+            )
             results[username] = f"ok ({len(new_posts)} new)"
         except Exception:
             logger.exception("Failed to check profile @%s", username)
@@ -48,12 +50,14 @@ async def check_all_profiles() -> dict:
 
 async def _check_profile(
     client: InstagramClient,
-    username: str,
+    profile: MonitoredProfile,
     max_posts: int,
     max_notif: int,
+    target: str = "main",
 ) -> list[InstagramPost]:
+    username = profile.username
     logger.debug("Checking @%s", username)
-    posts = client.fetch_latest_posts(username, count=max_posts)
+    posts = await client.fetch_latest_posts(username, count=max_posts)
 
     if not posts:
         update_profile_check(username, last_error="No posts returned")
@@ -62,8 +66,12 @@ async def _check_profile(
     latest_shortcode = posts[0].shortcode
     latest_taken_at = posts[0].taken_at
 
+    baseline = profile.last_seen_shortcode
+
     new_posts: list[InstagramPost] = []
     for post in posts:
+        if baseline and post.shortcode == baseline:
+            break
         if post_exists(post.shortcode):
             break
         new_posts.append(post)
@@ -94,21 +102,23 @@ async def _check_profile(
     for post in new_posts:
         if already >= max_notif:
             break
-        if was_notified_main(post.shortcode):
+        if target == "main" and was_notified_main(post.shortcode):
             already += 1
             continue
 
-        embed = build_embed(post)
-        ok = await send_webhook(embed, target="main")
-        if ok:
-            mark_notified_main(post.shortcode)
-            notified += 1
+        for payload in build_embeds(post):
+            ok = await send_webhook(payload, target=target)
+            if not ok:
+                logger.error("Failed to notify %s for @%s/%s", target, username, post.shortcode)
+                break
         else:
-            logger.error("Failed to notify main for @%s/%s", username, post.shortcode)
+            if target == "main":
+                mark_notified_main(post.shortcode)
+            notified += 1
 
     if notified:
         logger.info(
-            "@%s: %d new posts, notified %d to main", username, len(new_posts), notified
+            "@%s: %d new posts, notified %d to %s", username, len(new_posts), notified, target
         )
     elif new_posts:
         logger.info(
@@ -120,18 +130,20 @@ async def _check_profile(
 
 async def preview_latest(username: str, target: str = "test") -> bool:
     client = InstagramClient()
-    posts = client.fetch_latest_posts(username, count=1)
+    posts = await client.fetch_latest_posts(username, count=1)
     if not posts:
         logger.warning("No posts returned for @%s", username)
         return False
 
     post = posts[0]
-    embed = build_embed(post)
-    ok = await send_webhook(embed, target=target)
-    if ok:
-        year = post.taken_at.year if post.taken_at else "?"
-        logger.info("Previewed @%s/%s (%s) -> %s", username, post.shortcode, year, target)
-    return ok
+    for payload in build_embeds(post):
+        ok = await send_webhook(payload, target=target)
+        if not ok:
+            logger.warning("Preview failed for @%s -> %s", username, target)
+            return False
+    year = post.taken_at.year if post.taken_at else "?"
+    logger.info("Previewed @%s/%s (%s) -> %s", username, post.shortcode, year, target)
+    return True
 
 
 async def retry_pending_notifications() -> None:
@@ -150,8 +162,10 @@ async def retry_pending_notifications() -> None:
                     thumbnail_url=post.thumbnail_url,
                     is_video=post.is_video,
                 )
-                embed = build_embed(post_obj)
-                ok = await send_webhook(embed, target="main")
-                if ok:
+                for payload in build_embeds(post_obj):
+                    ok = await send_webhook(payload, target="main")
+                    if not ok:
+                        break
+                else:
                     mark_notified_main(post.shortcode)
                     logger.info("Retried notification for @%s/%s", post.username, post.shortcode)

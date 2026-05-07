@@ -2,21 +2,24 @@
 
 > Instagram-to-Discord artist upload monitor
 
-A small self-hosted Python service that monitors a fixed set of public Instagram artist profiles and posts newly detected uploads into a Discord server using webhooks.
+A small self-hosted Python service that monitors a fixed set of public Instagram profiles and posts newly detected uploads into a Discord server using webhooks.
 
-Designed for ~6 profiles, conservative polling, and bare-metal Linux deployment. No bot account required for the core monitor.
+Uses a headless Chromium browser (Playwright) to fetch profile data — no GraphQL hash chasing, no API rate-limiting cat-and-mouse.
 
 ## Features
 
 - Detects new Instagram posts/reels/carousels by shortcode deduplication
-- Sends clean Discord embeds with captions, media type, timestamp, and optional thumbnail
+- Full carousel album support — every image gets its own embed, up to 10 per message
+- Video posts get "New Instagram video" title with full-width thumbnail
+- Pinned posts are automatically filtered out so baselines and notifications target the real most recent post
+- Sends clean Discord embeds with captions, media type, timestamp, and full-width image
 - Separate main and test webhooks for safe previewing
 - SQLite storage with WAL mode for safe concurrent access
 - APScheduler with configurable interval and jitter
 - Per-profile error isolation — one failed profile never stops the rest
 - 429 retry handling for Discord rate limits
 - URL redaction in logs (never logs full webhook URLs)
-- Optional Instaloader session file support (anonymous works by default)
+- Authenticated access via browser cookies (no API session to expire)
 
 ## Quick start
 
@@ -25,13 +28,19 @@ git clone https://github.com/Dacilla/gramBot.git
 cd gramBot
 
 python -m venv venv
-source venv/bin/activate  # Windows: venv\Scripts\activate
+source venv/bin/activate
 pip install -r requirements.txt
+playwright install chromium
 
 cp .env.example .env
-# Edit .env with your Discord webhook URLs
+# Edit .env with your Discord webhook URLs and Instagram login username
 
 python -m app.main init-db
+
+# Inject Instagram cookies for authenticated access (run once)
+python login.py
+# Paste your sessionid, csrftoken, and ds_user_id from your browser
+
 python -m app.main add-profile artist_username --baseline-latest
 python -m app.main preview artist_username --target test
 python -m app.main run
@@ -46,16 +55,29 @@ python -m app.main
 | Command | Description |
 |---|---|
 | `init-db` | Create SQLite tables |
-| `add-profile USERNAME --baseline-latest` | Add a profile (sets baseline to latest post, no spam) |
+| `add-profile USERNAME --baseline-latest` | Add a profile (baselines the latest non-pinned post, no spam) |
 | `remove-profile USERNAME` | Remove a profile and its post history |
 | `list-profiles` | List all profiles with last-check status |
 | `enable USERNAME` | Enable a profile |
 | `disable USERNAME` | Soft-disable a profile (keeps history) |
-| `preview USERNAME --target test` | Fetch latest post and send embed to test webhook |
-| `check-once` | Run a single polling cycle across all enabled profiles |
+| `preview USERNAME --target test` | Fetch latest post and send embed to test (or main) webhook |
+| `check-once --target test` | Run a single polling cycle (default: main webhook) |
 | `run` | Run continuously on a schedule |
 | `status` | Show config, webhooks, and per-profile health |
 | `retry-pending` | Retry any posts that failed to notify |
+
+## Authentication
+
+The monitor uses a persistent Chromium browser session for Instagram access. Cookies are stored in `data/browser-data/`.
+
+To authenticate, extract these three cookies from your logged-in browser session (DevTools → Application → Cookies → instagram.com):
+- `sessionid`
+- `csrftoken`
+- `ds_user_id`
+
+Then run `python login.py` and paste them when prompted. The session is persisted across restarts.
+
+Set `INSTAGRAM_LOGIN_USERNAME` in `.env` to the username associated with the cookies.
 
 ## Configuration
 
@@ -66,12 +88,11 @@ Copy `.env.example` to `.env` and set:
 | `DISCORD_MAIN_WEBHOOK_URL` | — | Main Discord webhook for notifications |
 | `DISCORD_TEST_WEBHOOK_URL` | — | Test webhook for previews |
 | `CHECK_INTERVAL_MINUTES` | `45` | Minutes between poll cycles |
-| `CHECK_JITTER_MINUTES` | `10` | Random jitter per cycle |
+| `CHECK_JITTER_MINUTES` | `10` | Random jitter per cycle (actual interval: 35–55 min) |
 | `MAX_POSTS_PER_PROFILE_CHECK` | `3` | Max posts fetched per profile per check |
 | `MAX_NOTIFICATIONS_PER_PROFILE_PER_CHECK` | `2` | Max notifications sent per profile per check |
 | `LOG_LEVEL` | `INFO` | Python log level |
-| `INSTAGRAM_LOGIN_USERNAME` | — | Optional — enables session-based access |
-| `INSTAGRAM_SESSION_FILE` | `./data/instaloader-session` | Path to saved Instaloader session |
+| `INSTAGRAM_LOGIN_USERNAME` | — | Instagram username (for session validation) |
 
 ## Architecture
 
@@ -81,21 +102,23 @@ app/
   config.py             pydantic-settings from .env
   models.py             InstagramPost, MonitoredProfile, StoredPost dataclasses
   db.py                 SQLite CRUD (profiles, posts, notifications)
-  instagram_client.py   Instaloader wrapper (anonymous + optional session)
-  embed_builder.py      InstagramPost -> Discord embed payload
+  instagram_client.py   Playwright-based async Instagram client
+  embed_builder.py      InstagramPost → Discord embed payload(s)
   discord_webhook.py    aiohttp webhook sender with 429 retry
   monitor.py            Core detection and notification logic
   scheduler.py          APScheduler with jitter
   logging_setup.py      Structured stdout logging
+login.py                One-shot cookie injection for Instagram auth
 tests/
 systemd/
 ```
 
-All Instagram objects are wrapped in plain dataclasses so the rest of the app is decoupled from Instaloader.
+Instagram data is fetched by intercepting the `api/v1/users/web_profile_info/` XHR on profile pages. Carousel posts include `edge_sidecar_to_children` which provides all child images.
 
 ## Systemd deployment
 
 ```bash
+# Edit systemd/ig-monitor.service to match your install path and user
 sudo cp systemd/ig-monitor.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now ig-monitor
@@ -112,11 +135,3 @@ python -m pytest tests/ -v
 ```bash
 python -m ruff check app/ tests/
 ```
-
-## Intentional non-goals
-
-- No mass scraping or story monitoring
-- No private account tracking
-- No login-wall bypassing
-- No media downloading or rehosting
-- No public multi-server SaaS bot

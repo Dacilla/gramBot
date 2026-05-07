@@ -6,11 +6,14 @@ This file provides guidance to Claude when working with code in this repository.
 
 gramBot is a Python webhook-only service that monitors public Instagram profiles and posts new uploads to Discord via webhooks. No Discord bot account is required. The core service runs as a daemon with APScheduler-based polling.
 
+Instagram data is fetched via Playwright (headless Chromium) by intercepting the `web_profile_info` API response from Instagram's profile pages. This avoids the API rate-limiting and query-hash churn that plagues Instaloader.
+
 ## Build and test commands
 
 ```bash
-# Install dependencies
+# Install dependencies (requires Chromium for Playwright)
 pip install -r requirements.txt
+playwright install chromium
 
 # Run all tests
 python -m pytest tests/ -v
@@ -31,26 +34,32 @@ app/main.py                  CLI entry point — argparse subcommands
 app/config.py                pydantic-settings from .env
 app/models.py                Shared dataclasses (InstagramPost, MonitoredProfile, StoredPost)
 app/db.py                    SQLite CRUD — profiles table, posts table, settings table
-app/instagram_client.py      Instaloader wrapper — wraps Post objects in InstagramPost dataclass
-app/embed_builder.py         InstagramPost → Discord embed dict (caption truncation, media type)
+app/instagram_client.py      Playwright-based Instagram client — async, intercepts XHR
+app/embed_builder.py         InstagramPost → Discord embed(s) — carousel, video, image
 app/discord_webhook.py       aiohttp → Discord webhook POST with 429 retry
 app/monitor.py               Core loop: fetch posts, dedupe by shortcode, notify, update DB
 app/scheduler.py             APScheduler with configurable interval + jitter
 app/logging_setup.py         Structured stdout logger ("igmonitor")
+
+login.py                     One-shot script to inject Instagram cookies for auth
 ```
 
 ## Key design decisions
 
+- **Playwright over Instaloader.** Intercepts `web_profile_info` XHR on profile pages. Uses a real browser with persistent cookies. No rate-limit cat-and-mouse. Requires `playwright install chromium`.
+- **Persistent browser context.** Cookies stored in `data/browser-data/`. On first run, authenticate by running `login.py` to inject your Instagram cookies from a real browser session.
 - **Shortcode as dedupe key.** Instagram shortcodes are globally unique. The `posts` table prevents double-notification by `shortcode` primary key.
-- **Plain dataclasses over ORM.** `InstagramPost`, `MonitoredProfile`, `StoredPost` are `@dataclass`. No SQLAlchemy. The Instaloader layer is fully abstracted behind `InstagramClient` → `InstagramPost`.
-- **Bootstrap behavior.** `add-profile --baseline-latest` fetches the current latest post and stores its shortcode as `last_seen_shortcode`. No notification is sent. Only posts newer than the baseline trigger notifications.
+- **Baseline enforcement.** `add-profile --baseline-latest` fetches the current latest non-pinned post and stores its shortcode as `last_seen_shortcode`. On the first check, posts at or before the baseline are skipped — no notification spam.
+- **Pinned post filtering.** Instagram returns pinned posts first in the timeline. The client filters them out so baselines and notifications always target the actual most recent post.
+- **Carousel support.** Multi-image posts (GraphSidecar) send one embed per image, up to 10 per Discord message. Albums with >10 images are split across multiple webhook messages, with a "X more on Instagram" note.
+- **Video handling.** Video posts (GraphVideo) get a "New Instagram video" title and full-width thumbnail image. Footer indicates media type.
 - **Sequential checks, not concurrent.** Profiles are checked one at a time to keep request volume low.
 - **No secrets in logs.** `discord_webhook.py` redacts webhook URLs with a regex before logging.
 - **WAL mode.** SQLite uses WAL journal mode so a future Discord commands bot can read concurrently.
 
 ## Database tables
 
-- `monitored_profiles` — one row per tracked username, with enable state, last-check timestamps, last error
+- `monitored_profiles` — one row per tracked username, with enable state, last-check timestamps, last error, baseline shortcode
 - `posts` — every seen post by shortcode, with `notified_main_at` / `notified_test_at` timestamps
 - `settings` — key-value store (reserved for future use)
 
