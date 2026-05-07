@@ -1,0 +1,15 @@
+[Unit]
+Description=Instagram to Discord Monitor
+After=network.target
+
+[Service]
+Type=simple
+User=igmonitor
+WorkingDirectory=/opt/instagram-discord-monitor
+Environment="PATH=/opt/instagram-discord-monitor/venv/bin"
+ExecStart=/opt/instagram-discord-monitor/venv/bin/python -m app.main run
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
