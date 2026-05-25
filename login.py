@@ -16,6 +16,7 @@ from pathlib import Path
 from playwright.async_api import async_playwright
 
 from app.config import get_settings
+from app.instagram_client import _launch_browser_context
 
 
 async def inject(cookies: list[dict]) -> None:
@@ -23,8 +24,9 @@ async def inject(cookies: list[dict]) -> None:
     browser_dir = Path(settings.database_path).parent / "browser-data"
 
     async with async_playwright() as p:
-        browser = await p.chromium.launch_persistent_context(
-            user_data_dir=str(browser_dir),
+        browser = await _launch_browser_context(
+            p,
+            str(browser_dir),
             headless=True,
             args=["--no-sandbox"],
         )

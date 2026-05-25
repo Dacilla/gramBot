@@ -31,19 +31,18 @@ async def check_all_profiles(target: str = "main") -> dict:
         logger.info("No enabled profiles to check")
         return results
 
-    client = InstagramClient()
-
-    for profile in profiles:
-        username = profile.username
-        try:
-            new_posts = await _check_profile(
-                client, profile, max_posts, max_notif, target=target
-            )
-            results[username] = f"ok ({len(new_posts)} new)"
-        except Exception:
-            logger.exception("Failed to check profile @%s", username)
-            update_profile_check(username, last_error="Check failed with exception")
-            results[username] = "error"
+    async with InstagramClient() as client:
+        for profile in profiles:
+            username = profile.username
+            try:
+                new_posts = await _check_profile(
+                    client, profile, max_posts, max_notif, target=target
+                )
+                results[username] = f"ok ({len(new_posts)} new)"
+            except Exception:
+                logger.exception("Failed to check profile @%s", username)
+                update_profile_check(username, last_error="Check failed with exception")
+                results[username] = "error"
 
     return results
 
@@ -129,21 +128,21 @@ async def _check_profile(
 
 
 async def preview_latest(username: str, target: str = "test") -> bool:
-    client = InstagramClient()
-    posts = await client.fetch_latest_posts(username, count=1)
-    if not posts:
-        logger.warning("No posts returned for @%s", username)
-        return False
-
-    post = posts[0]
-    for payload in build_embeds(post):
-        ok = await send_webhook(payload, target=target)
-        if not ok:
-            logger.warning("Preview failed for @%s -> %s", username, target)
+    async with InstagramClient() as client:
+        posts = await client.fetch_latest_posts(username, count=1)
+        if not posts:
+            logger.warning("No posts returned for @%s", username)
             return False
-    year = post.taken_at.year if post.taken_at else "?"
-    logger.info("Previewed @%s/%s (%s) -> %s", username, post.shortcode, year, target)
-    return True
+
+        post = posts[0]
+        for payload in build_embeds(post):
+            ok = await send_webhook(payload, target=target)
+            if not ok:
+                logger.warning("Preview failed for @%s -> %s", username, target)
+                return False
+        year = post.taken_at.year if post.taken_at else "?"
+        logger.info("Previewed @%s/%s (%s) -> %s", username, post.shortcode, year, target)
+        return True
 
 
 async def retry_pending_notifications() -> None:

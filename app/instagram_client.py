@@ -1,65 +1,101 @@
 import logging
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from playwright.async_api import async_playwright, BrowserContext, TimeoutError as PWTimeout
+from playwright.async_api import (
+    BrowserContext,
+    Playwright,
+    TimeoutError as PWTimeout,
+    async_playwright,
+)
 from .config import get_settings
 from .models import InstagramPost
 
 logger = logging.getLogger("igmonitor.instagram")
 
-_PLAYWRIGHT = None
-_BROWSER_CONTEXT: Optional[BrowserContext] = None
+
+def _playwright_cache_dir() -> Path:
+    return Path.home() / ".cache" / "ms-playwright"
 
 
-async def _ensure_browser() -> BrowserContext:
-    global _PLAYWRIGHT, _BROWSER_CONTEXT
-    if _BROWSER_CONTEXT is not None:
-        return _BROWSER_CONTEXT
+def _find_fallback_chromium_executable() -> Optional[str]:
+    candidates: list[tuple[int, Path]] = []
+    patterns = (
+        ("chromium_headless_shell-*", "chrome-headless-shell-linux64/chrome-headless-shell"),
+        ("chromium-*", "chrome-linux64/chrome"),
+    )
 
-    settings = get_settings()
-    browser_dir = Path(settings.database_path).parent / "browser-data"
-    browser_dir.mkdir(parents=True, exist_ok=True)
+    for glob_pattern, relative_binary in patterns:
+        for browser_dir in _playwright_cache_dir().glob(glob_pattern):
+            match = re.search(r"-(\d+)$", browser_dir.name)
+            if not match:
+                continue
+            executable = browser_dir / relative_binary
+            if executable.is_file():
+                candidates.append((int(match.group(1)), executable))
 
-    _PLAYWRIGHT = await async_playwright().start()
-    _BROWSER_CONTEXT = await _PLAYWRIGHT.chromium.launch_persistent_context(
-        user_data_dir=str(browser_dir),
-        headless=True,
-        args=[
-            "--no-sandbox",
-            "--disable-dev-shm-usage",
-            "--disable-blink-features=AutomationControlled",
-        ],
-        user_agent=(
+    if not candidates:
+        return None
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return str(candidates[0][1])
+
+
+async def _launch_browser_context(
+    playwright: Playwright,
+    user_data_dir: str,
+    *,
+    headless: bool = True,
+    args: Optional[list[str]] = None,
+) -> BrowserContext:
+    launch_kwargs = {
+        "user_data_dir": user_data_dir,
+        "headless": headless,
+        "args": args or [],
+        "user_agent": (
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
             "(KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"
         ),
-        viewport={"width": 1920, "height": 1080},
-        locale="en-US",
-    )
+        "viewport": {"width": 1920, "height": 1080},
+        "locale": "en-US",
+    }
 
-    if settings.instagram_login_username:
-        logged_in = await _check_logged_in()
-        if logged_in:
-            logger.info("Browser session is authenticated")
-        else:
-            logger.info("Not authenticated — running without login")
+    try:
+        return await playwright.chromium.launch_persistent_context(**launch_kwargs)
+    except Exception as exc:
+        if "Executable doesn't exist" not in str(exc):
+            raise
 
-    return _BROWSER_CONTEXT
+        fallback_executable = _find_fallback_chromium_executable()
+        if not fallback_executable:
+            raise
+
+        logger.warning(
+            "Playwright bundled Chromium is missing; falling back to %s",
+            fallback_executable,
+        )
+        return await playwright.chromium.launch_persistent_context(
+            **launch_kwargs,
+            executable_path=fallback_executable,
+        )
 
 
-async def _check_logged_in() -> bool:
-    page = await _BROWSER_CONTEXT.new_page()
+async def _check_logged_in(ctx: BrowserContext) -> bool:
+    page = await ctx.new_page()
     try:
         await page.goto("https://www.instagram.com/", timeout=15000)
         await page.wait_for_timeout(2000)
         has_login = await page.locator('input[name="username"]').count() > 0
-        await page.close()
         return not has_login
     except Exception:
-        await page.close()
         return False
+    finally:
+        try:
+            await page.close()
+        except Exception:
+            pass
 
 
 def _parse_node(node: dict, username: str) -> InstagramPost:
@@ -119,12 +155,61 @@ def _parse_node(node: dict, username: str) -> InstagramPost:
 
 class InstagramClient:
     def __init__(self) -> None:
+        self._playwright: Optional[Playwright] = None
         self._ctx: Optional[BrowserContext] = None
+
+    async def __aenter__(self) -> "InstagramClient":
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        await self.close()
 
     async def _get_ctx(self) -> BrowserContext:
         if self._ctx is None:
-            self._ctx = await _ensure_browser()
+            settings = get_settings()
+            browser_dir = Path(settings.database_path).parent / "browser-data"
+            browser_dir.mkdir(parents=True, exist_ok=True)
+
+            self._playwright = await async_playwright().start()
+            try:
+                self._ctx = await _launch_browser_context(
+                    self._playwright,
+                    str(browser_dir),
+                    headless=True,
+                    args=[
+                        "--no-sandbox",
+                        "--disable-dev-shm-usage",
+                        "--disable-blink-features=AutomationControlled",
+                    ],
+                )
+            except Exception:
+                await self.close()
+                raise
+
+            if settings.instagram_login_username:
+                logged_in = await _check_logged_in(self._ctx)
+                if logged_in:
+                    logger.info("Browser session is authenticated")
+                else:
+                    logger.info("Not authenticated - running without login")
         return self._ctx
+
+    async def close(self) -> None:
+        ctx = self._ctx
+        self._ctx = None
+        if ctx is not None:
+            try:
+                await ctx.close()
+            except Exception:
+                logger.exception("Failed to close Playwright browser context")
+
+        playwright = self._playwright
+        self._playwright = None
+        if playwright is not None:
+            try:
+                await playwright.stop()
+            except Exception:
+                logger.exception("Failed to stop Playwright")
 
     async def fetch_latest_posts(
         self, username: str, count: int = 3
@@ -150,13 +235,10 @@ class InstagramClient:
             data = await response.json()
         except PWTimeout:
             logger.warning("Timed out waiting for profile @%s API response", username)
-            await page.close()
             return []
         except Exception:
             logger.exception("Failed to fetch profile @%s", username)
-            await page.close()
             return []
-
         finally:
             try:
                 await page.close()

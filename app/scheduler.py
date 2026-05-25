@@ -1,6 +1,8 @@
 import asyncio
+import contextlib
 import logging
 import random
+import signal
 from datetime import timezone
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -17,6 +19,18 @@ async def run_scheduler() -> None:
     jitter = settings.check_jitter_minutes
 
     scheduler = AsyncIOScheduler(timezone=timezone.utc)
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def _request_shutdown() -> None:
+        if stop_event.is_set():
+            return
+        logger.info("Shutdown signal received")
+        stop_event.set()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        with contextlib.suppress(NotImplementedError):
+            loop.add_signal_handler(sig, _request_shutdown)
 
     @scheduler.scheduled_job("interval", minutes=interval, jitter=random.randint(0, int(jitter * 60)))
     async def _check_job() -> None:
@@ -34,12 +48,19 @@ async def run_scheduler() -> None:
     # Run an immediate check on startup
     first_delay = random.randint(5, 30)
     logger.info("First check in %d seconds...", first_delay)
-    await asyncio.sleep(first_delay)
-    logger.info("Running initial check")
-    await check_all_profiles()
+    try:
+        await asyncio.wait_for(stop_event.wait(), timeout=first_delay)
+    except asyncio.TimeoutError:
+        logger.info("Running initial check")
+        await check_all_profiles()
+    else:
+        logger.info("Shutdown requested before initial check")
 
     try:
-        await asyncio.Event().wait()
-    except asyncio.CancelledError:
+        await stop_event.wait()
+    finally:
         scheduler.shutdown(wait=False)
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with contextlib.suppress(NotImplementedError):
+                loop.remove_signal_handler(sig)
         logger.info("Scheduler shut down")

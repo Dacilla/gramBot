@@ -25,6 +25,14 @@ def _cmd_init_db() -> None:
     logger.info("Database initialised successfully")
 
 
+async def _fetch_baseline_shortcode(username: str) -> str | None:
+    async with InstagramClient() as client:
+        posts = await client.fetch_latest_posts(username, count=1)
+        if posts:
+            return posts[0].shortcode
+    return None
+
+
 def _cmd_add_profile(username: str, baseline_latest: bool = False) -> None:
     username = username.strip().lower()
     if not username:
@@ -33,10 +41,8 @@ def _cmd_add_profile(username: str, baseline_latest: bool = False) -> None:
 
     baseline = None
     if baseline_latest:
-        client = InstagramClient()
-        posts = asyncio.run(client.fetch_latest_posts(username, count=1))
-        if posts:
-            baseline = posts[0].shortcode
+        baseline = asyncio.run(_fetch_baseline_shortcode(username))
+        if baseline:
             logger.info("Baseline set to %s", baseline)
         else:
             logger.warning("Could not fetch latest post for @%s, no baseline set", username)
