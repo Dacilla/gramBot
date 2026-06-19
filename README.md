@@ -19,7 +19,7 @@ Uses a headless Chromium browser (Playwright) to fetch profile data — no Graph
 - Per-profile error isolation — one failed profile never stops the rest
 - 429 retry handling for Discord rate limits
 - URL redaction in logs (never logs full webhook URLs)
-- Authenticated access via browser cookies (no API session to expire)
+- Authenticated access via browser cookies with Playwright persistent context
 
 ## Quick start
 
@@ -70,12 +70,18 @@ python -m app.main
 
 The monitor uses a persistent Chromium browser session for Instagram access. Cookies are stored in `data/browser-data/`.
 
+### Initial authentication
+
 To authenticate, extract these three cookies from your logged-in browser session (DevTools → Application → Cookies → instagram.com):
 - `sessionid`
 - `csrftoken`
 - `ds_user_id`
 
 Then run `python login.py` and paste them when prompted. The session is persisted across restarts.
+
+### Cookie expiration
+
+Instagram sessions periodically expire (typically every few weeks). If the monitor reports "401" errors or "Profile not found" for all profiles, the cookies are stale. Delete `data/browser-data/` and re-run `python login.py` with fresh cookies from a live browser session.
 
 Set `INSTAGRAM_LOGIN_USERNAME` in `.env` to the username associated with the cookies.
 
@@ -113,7 +119,7 @@ tests/
 systemd/
 ```
 
-Instagram data is fetched by intercepting the `api/v1/users/web_profile_info/` XHR on profile pages. Carousel posts include `edge_sidecar_to_children` which provides all child images.
+Instagram data is fetched by intercepting the GraphQL query (`/graphql/query`) response on profile pages. Instagram deprecated the REST `web_profile_info` endpoint in mid-2026. Carousel posts include `edge_sidecar_to_children` which provides all child images.
 
 ## Systemd deployment
 

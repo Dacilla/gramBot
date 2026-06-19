@@ -6,7 +6,7 @@ This file provides guidance to Claude when working with code in this repository.
 
 gramBot is a Python webhook-only service that monitors public Instagram profiles and posts new uploads to Discord via webhooks. No Discord bot account is required. The core service runs as a daemon with APScheduler-based polling.
 
-Instagram data is fetched via Playwright (headless Chromium) by intercepting the `web_profile_info` API response from Instagram's profile pages. This avoids the API rate-limiting and query-hash churn that plagues Instaloader.
+Instagram data is fetched via Playwright (headless Chromium) by intercepting the GraphQL query (`/graphql/query`) response from Instagram's profile pages. Instagram deprecated the REST `web_profile_info` endpoint in mid-2026; the GraphQL response retains the same `edge_owner_to_timeline_media` data structure.
 
 ## Build and test commands
 
@@ -34,7 +34,7 @@ app/main.py                  CLI entry point — argparse subcommands
 app/config.py                pydantic-settings from .env
 app/models.py                Shared dataclasses (InstagramPost, MonitoredProfile, StoredPost)
 app/db.py                    SQLite CRUD — profiles table, posts table, settings table
-app/instagram_client.py      Playwright-based Instagram client — async, intercepts XHR
+app/instagram_client.py      Playwright-based Instagram client — async, intercepts GraphQL response
 app/embed_builder.py         InstagramPost → Discord embed(s) — carousel, video, image
 app/discord_webhook.py       aiohttp → Discord webhook POST with 429 retry
 app/monitor.py               Core loop: fetch posts, dedupe by shortcode, notify, update DB
@@ -47,6 +47,7 @@ login.py                     One-shot script to inject Instagram cookies for aut
 ## Key design decisions
 
 - **Playwright over Instaloader.** Intercepts `web_profile_info` XHR on profile pages. Uses a real browser with persistent cookies. No rate-limit cat-and-mouse. Requires `playwright install chromium`.
+- **GraphQL API migration.** Instagram deprecated `web_profile_info` in mid-2026. The client now intercepts `/graphql/query` responses which share the same `edge_owner_to_timeline_media` structure. The `_parse_node` parser works against both response formats.
 - **Persistent browser context.** Cookies stored in `data/browser-data/`. On first run, authenticate by running `login.py` to inject your Instagram cookies from a real browser session.
 - **Shortcode as dedupe key.** Instagram shortcodes are globally unique. The `posts` table prevents double-notification by `shortcode` primary key.
 - **Baseline enforcement.** `add-profile --baseline-latest` fetches the current latest non-pinned post and stores its shortcode as `last_seen_shortcode`. On the first check, posts at or before the baseline are skipped — no notification spam.

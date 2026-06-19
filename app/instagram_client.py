@@ -222,7 +222,7 @@ class InstagramClient:
 
         try:
             async with page.expect_response(
-                lambda r: "web_profile_info" in r.url and username in r.url,
+                lambda r: "/graphql/query" in r.url,
                 timeout=15000,
             ) as resp_info:
                 await page.goto(
@@ -232,6 +232,11 @@ class InstagramClient:
                 )
 
             response = await resp_info.value
+            if response.status != 200:
+                logger.warning(
+                    "GraphQL API returned %d for @%s", response.status, username
+                )
+                return []
             data = await response.json()
         except PWTimeout:
             logger.warning("Timed out waiting for profile @%s API response", username)
