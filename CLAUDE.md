@@ -6,14 +6,14 @@ This file provides guidance to Claude when working with code in this repository.
 
 gramBot is a Python webhook-only service that monitors public Instagram profiles and posts new uploads to Discord via webhooks. No Discord bot account is required. The core service runs as a daemon with APScheduler-based polling.
 
-Instagram data is fetched via Playwright (headless Chromium) by intercepting the GraphQL query (`/graphql/query`) response from Instagram's profile pages. Instagram deprecated the REST `web_profile_info` endpoint in mid-2026; the GraphQL response retains the same `edge_owner_to_timeline_media` data structure.
+Instagram data is fetched via a headless Chromium browser orchestrated by [crawlee-python](https://github.com/apify/crawlee-python), which provides browser-fingerprint generation (via `browserforge`'s `DefaultFingerprintGenerator`), persistent-context management, and session/cookie helpers. The client intercepts GraphQL responses fired by IG's own page JavaScript and selects the one whose body contains the timeline key — either the v1 shape `xdt_api__v1__feed__user_timeline_graphql_connection` (current) or the legacy `edge_owner_to_timeline_media`. Response-shape matching (rather than URL-substring matching) is required because IG fires several `/graphql/query` requests per profile page in unpredictable order, so a URL match alone would occasionally grab the wrong query.
 
 ## Build and test commands
 
 ```bash
-# Install dependencies (requires Chromium for Playwright)
+# Install dependencies (crawlee-python pulls Playwright; Chromium is required too)
 pip install -r requirements.txt
-playwright install chromium
+playwright install chromium   # crawlee-python uses Playwright under the hood
 
 # Run all tests
 python -m pytest tests/ -v
@@ -34,21 +34,24 @@ app/main.py                  CLI entry point — argparse subcommands
 app/config.py                pydantic-settings from .env
 app/models.py                Shared dataclasses (InstagramPost, MonitoredProfile, StoredPost)
 app/db.py                    SQLite CRUD — profiles table, posts table, settings table
-app/instagram_client.py      Playwright-based Instagram client — async, intercepts GraphQL response
+app/instagram_client.py      crawlee-python + Playwright async Instagram client — fingerprinted persistent Chromium context, response-shape GraphQL matching, retries, auto-login
 app/embed_builder.py         InstagramPost → Discord embed(s) — carousel, video, image
 app/discord_webhook.py       aiohttp → Discord webhook POST with 429 retry
-app/monitor.py               Core loop: fetch posts, dedupe by shortcode, notify, update DB
+app/monitor.py               Core loop: fetch posts, dedupe by shortcode, notify, update DB, auto-login orchestrator
 app/scheduler.py             APScheduler with configurable interval + jitter
 app/logging_setup.py         Structured stdout logger ("igmonitor")
 
-login.py                     One-shot script to inject Instagram cookies for auth
+login.py                     One-shot auth setup — `python login.py` (cookie paste) or `python login.py --form` (drive IG login form using INSTAGRAM_LOGIN_USERNAME/PASSWORD)
 ```
 
 ## Key design decisions
 
-- **Playwright over Instaloader.** Intercepts `web_profile_info` XHR on profile pages. Uses a real browser with persistent cookies. No rate-limit cat-and-mouse. Requires `playwright install chromium`.
-- **GraphQL API migration.** Instagram deprecated `web_profile_info` in mid-2026. The client now intercepts `/graphql/query` responses which share the same `edge_owner_to_timeline_media` structure. The `_parse_node` parser works against both response formats.
-- **Persistent browser context.** Cookies stored in `data/browser-data/`. On first run, authenticate by running `login.py` to inject your Instagram cookies from a real browser session.
+- **crawlee-python over raw Playwright.** The persistent Chromium context is managed by `crawlee.browsers.BrowserPool.with_default_plugin(...)`. A `DefaultFingerprintGenerator` (via `browserforge`) produces an internally-consistent Chrome fingerprint (UA + viewport + locale + navigator + headers), masking the playwright/automation tells that IG blocks. Cookies persist in `data/browser-data/` (Playwright persistent-context semantics survive via crawlee's `user_data_dir` option). Requires `playwright install chromium`.
+- **GraphQL response-shape matching, not URL matching.** The client registers `page.on('response', ...)` and inspects every `/graphql/query` response, keeping the one whose body contains the timeline key — either the v1 shape `xdt_api__v1__feed__user_timeline_graphql_connection` (current) or the legacy `edge_owner_to_timeline_media`. IG fires multiple GraphQL queries on profile pages in unpredictable order; a URL-substring match alone could grab the wrong query (timeline vs user-info vs pinned-collection). The `_parse_node` parser works against the timeline node structure regardless of which GraphQL query delivered it. The parser also supports both response shapes (v1 and legacy) so a future or partial rollout of either doesn't break us.
+- **Stealth via init script.** A `post_page_create_hook` on the BrowserPool injects `STEALTH_JS` (`navigator.webdriver` removal, fake `window.chrome`, fake plugins, etc.) once per persistent context.
+- **Retries with backoff.** `fetch_latest_posts` retries transient `InstagramAPIError`s up to 3 times (5s / 15s / 30s with jitter). Auth/NotFound/Private errors are not retried (would just keep failing the same way).
+- **Session keepalive via daemon usage.** Instagram's `sessionid` is refreshed server-side on every use; it dies only after ~90 days of *inactivity*, not 90 days absolute. The daemon polling every 35–55 min keeps the session warm indefinitely; the only failure mode is the daemon being down for weeks. On session death: alert to Discord; if `INSTAGRAM_LOGIN_USERNAME` + `INSTAGRAM_LOGIN_PASSWORD` are set, attempt `client.auto_login()` once per `check_all_profiles` cycle (limited by `_auto_login_attempted` reset each cycle) and retry the failed profile. IG often challenges automated logins (SMS/email checkpoint) — see README for caveats.
+- **Persistent browser context.** Cookies stored in `data/browser-data/`. On first run, authenticate by running `login.py` to inject your Instagram cookies from a real browser session (or use `login.py --form` with credentials in `.env`).
 - **Shortcode as dedupe key.** Instagram shortcodes are globally unique. The `posts` table prevents double-notification by `shortcode` primary key.
 - **Baseline enforcement.** `add-profile --baseline-latest` fetches the current latest non-pinned post and stores its shortcode as `last_seen_shortcode`. On the first check, posts at or before the baseline are skipped — no notification spam.
 - **Pinned post filtering.** Instagram returns pinned posts first in the timeline. The client filters them out so baselines and notifications always target the actual most recent post.
@@ -68,6 +71,8 @@ login.py                     One-shot script to inject Instagram cookies for aut
 
 - `tests/conftest.py` — fixtures for temp SQLite DBs and mocked settings
 - `tests/test_db.py` — CRUD operations, duplicate inserts, notification tracking
+- `tests/test_embed_builder.py` — caption formatting, embed structure, edge cases
+- Instagram and Discord I/O are not tested directly (network-dependent); the `InstagramClient` itself is integration-tested only via mocked `BrowserPool` fixtures in `tests/test_instagram_client.py`
 - `tests/test_embed_builder.py` — caption formatting, embed structure, edge cases
 - Instagram and Discord I/O are not tested directly (network-dependent)
 

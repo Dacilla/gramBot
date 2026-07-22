@@ -1,4 +1,4 @@
-playwright>=1.59
+playwright>=1.61
 aiohttp>=3.9
 python-dotenv>=1.0
 APScheduler>=3.10
@@ -8,3 +8,5 @@ discord.py>=2.4
 ruff>=0.11
 pytest>=8.0
 pytest-asyncio>=0.25
+crawlee[playwright,impit]>=1.8,<2.0
+impit>=0.7

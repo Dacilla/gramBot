@@ -17,11 +17,12 @@ def _sanitize_url(url: str) -> str:
 
 async def send_webhook(payload: dict, target: str = "main") -> bool:
     settings = get_settings()
-    url = (
-        settings.discord_main_webhook_url
-        if target == "main"
-        else settings.discord_test_webhook_url
-    )
+    if target == "alert":
+        url = settings.discord_alert_webhook_url
+    elif target == "main":
+        url = settings.discord_main_webhook_url
+    else:
+        url = settings.discord_test_webhook_url
 
     if not url:
         logger.warning("No webhook URL configured for target=%s, skipping send", target)

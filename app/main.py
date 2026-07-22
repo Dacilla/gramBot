@@ -12,7 +12,7 @@ from .db import (
     enable_profile,
     delete_profile,
 )
-from .instagram_client import InstagramClient
+from .instagram_client import InstagramAPIError, InstagramClient
 from .logging_setup import setup_logging
 from .monitor import check_all_profiles, preview_latest, retry_pending_notifications
 from .scheduler import run_scheduler
@@ -27,7 +27,11 @@ def _cmd_init_db() -> None:
 
 async def _fetch_baseline_shortcode(username: str) -> str | None:
     async with InstagramClient() as client:
-        posts = await client.fetch_latest_posts(username, count=1)
+        try:
+            posts = await client.fetch_latest_posts(username, count=1)
+        except InstagramAPIError as exc:
+            logger.warning("Could not fetch baseline for @%s: %s", username, exc)
+            return None
         if posts:
             return posts[0].shortcode
     return None
@@ -111,6 +115,7 @@ def _cmd_status() -> None:
     print(f"Max posts/check:{settings.max_posts_per_profile_check}")
     print(f"Main webhook:   {'configured' if settings.discord_main_webhook_url else 'NOT SET'}")
     print(f"Test webhook:   {'configured' if settings.discord_test_webhook_url else 'NOT SET'}")
+    print(f"Alert webhook:  {'configured' if settings.discord_alert_webhook_url else 'NOT SET'}")
     print()
     for p in profiles:
         state = "ENABLED" if p.enabled else "disabled"

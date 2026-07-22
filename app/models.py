@@ -21,20 +21,20 @@ class Settings(BaseSettings):
     database_path: str = Field(default_factory=_default_db_path)
     discord_main_webhook_url: str = Field(default="")
     discord_test_webhook_url: str = Field(default="")
+    discord_alert_webhook_url: str = Field(default="")
     check_interval_minutes: int = Field(default=45)
     check_jitter_minutes: int = Field(default=10)
     max_posts_per_profile_check: int = Field(default=3)
     max_notifications_per_profile_per_check: int = Field(default=2)
     log_level: str = Field(default="INFO")
     instagram_login_username: str = Field(default="")
-    instagram_session_file: str = Field(default="./data/instaloader-session")
+    instagram_login_password: str = Field(default="")
+    instagram_headless: bool = Field(default=True)
+    instagram_proxy_url: str = Field(default="")
 
     @property
-    def session_file_path(self) -> str:
-        p = Path(self.instagram_session_file)
-        if not p.is_absolute():
-            p = Path(__file__).resolve().parent.parent / p
-        return str(p)
+    def has_login_credentials(self) -> bool:
+        return bool(self.instagram_login_username and self.instagram_login_password)
 
 
 @dataclass
