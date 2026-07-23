@@ -4,7 +4,7 @@
 
 A small self-hosted Python service that monitors a fixed set of public Instagram profiles and posts newly detected uploads into a Discord server using webhooks.
 
-Uses a headless Chromium browser to fetch profile data, with [crawlee-python](https://github.com/apify/crawlee-python) and the [impit](https://github.com/apify/impit) backend providing real-Chrome TLS/HTTP fingerprinting and browser-fingerprint generation. No GraphQL hash chasing, no API rate-limiting cat-and-mouse.
+Uses a headless Chromium browser to fetch profile data, driven by a [crawlee-python](https://github.com/apify/crawlee-python) `BrowserPool` on a persistent context, with `browserforge`'s `DefaultFingerprintGenerator` producing an internally-consistent real-Chrome fingerprint (UA + viewport + locale + navigator + headers). No GraphQL hash chasing, no API rate-limiting cat-and-mouse.
 
 ## Features
 
@@ -75,7 +75,7 @@ The monitor uses a persistent Chromium browser session for Instagram access. Coo
 
 ### Why the session stays alive automatically
 
-Instagram's `sessionid` is **refreshed by the server every time it is used**. The token is widely misreported as having a fixed lifetime; in reality Instagram only invalidates it after roughly 90 days of *inactivity*, not 90 days absolute. Because the monitor polls every 30–55 minutes (and crawlee keeps the persistent Chromium profile), the cookies get exercised continuously — so an authenticated session attached to a continuously-running daemon lasts effectively indefinitely. The main failure mode is the daemon being down for weeks, which is what kills the session.
+Instagram's `sessionid` is **refreshed by the server every time it is used**. The token is widely misreported as having a fixed lifetime; in reality Instagram only invalidates it after roughly 90 days of *inactivity*, not 90 days absolute. Because the monitor polls every 35–55 minutes (and crawlee keeps the persistent Chromium profile), the cookies get exercised continuously — so an authenticated session attached to a continuously-running daemon lasts effectively indefinitely. The main failure mode is the daemon being down for weeks, which is what kills the session.
 
 ### Initial authentication — two modes
 
@@ -103,6 +103,7 @@ Tip: set `INSTAGRAM_HEADLESS=false` in `.env` first so you can watch the browser
 ⚠️ Caveats:
 - Storing your password in `.env` is a real risk; protect the file.
 - IG often challenges automated logins (SMS/email checkpoint), especially if the connecting IP/fingerprint differs from your usual usage. If `--form` gets stuck on a challenge, fall back to the cookie-paste flow.
+- The daemon now distinguishes a plain session expiry from an **account-flag challenge** (the "we suspect automated behaviour" / scraping-warning or checkpoint page). In the latter case it alerts clearly that the account is flagged and needs a manual login — automated re-login cannot pass a hard checkpoint. Auto-login otherwise clears the stale session, dismisses interstitials, and refreshes the session unattended.
 - Use a dedicated secondary account when possible; don't risk your main IG account on automated login.
 
 ### Session expiration while running
@@ -110,9 +111,14 @@ Tip: set `INSTAGRAM_HEADLESS=false` in `.env` first so you can watch the browser
 If the monitor reports "session expired" / HTTP 401/403 / `InstagramAuthError` for all profiles, the cookies are stale. Behaviour depends on what you've configured:
 
 - **Alert-only (default, no `INSTAGRAM_LOGIN_PASSWORD`).** The monitor sends a Discord alert to `DISCORD_ALERT_WEBHOOK_URL` (if set) and stops checking profiles until you re-run `python login.py`. Delete `data/browser-data/` first if the persistent context itself is suspicious to IG.
-- **Opt-in auto-login (`INSTAGRAM_LOGIN_USERNAME` + `INSTAGRAM_LOGIN_PASSWORD`).** When the session dies mid-run, the monitor drives the IG login form once, refreshes the session, and resumes the current cycle. The auto-login is attempted at most once per `check_all_profiles` cycle to avoid looping on a challenge page.
+- **Opt-in auto-login (`INSTAGRAM_LOGIN_USERNAME` + `INSTAGRAM_LOGIN_PASSWORD`).** When the session dies mid-run, the monitor drives the IG login form once, refreshes the session, and resumes the current cycle. The auto-login is attempted at most once per `check_all_profiles` cycle to avoid looping on a challenge page. Concretely, `auto_login`:
+  - clears any stale/expired session cookies first, so IG serves the real login form (a dead `sessionid` can otherwise make IG bounce to a challenge page with no password field, which previously looked like "login form never appeared");
+  - best-effort dismisses IG interstitials (cookie-consent dialogs and the "we suspect automated behaviour" warning);
+  - detects account-flag challenge pages (`/accounts/scraping_warning/`, `/challenge/`, `/accounts/checkpoint/`, etc.) and, if one is served instead of the login form, raises a clear error and alerts that the account is flagged and needs a **manual** login.
 
 Set `INSTAGRAM_LOGIN_USERNAME` in `.env` to the username associated with the cookies.
+
+> Note: a flagged account is an IG-side condition, not a code bug. If the alert says the account is flagged, log in manually from a real browser (and consider changing the password) to clear the checkpoint before automated access can resume.
 
 ## Configuration
 
@@ -155,7 +161,7 @@ Instagram data is fetched by intercepting GraphQL responses fired by Instagram's
 
 Instagram migrated mid-2026 from the legacy web-GraphQL shape (`edge_owner_to_timeline_media`) to the v1-API-wrapped-in-GraphQL shape (`xdt_api__v1__feed__user_timeline_graphql_connection`). Field names also migrated (`shortcode`→`code`, `taken_at_timestamp`→`taken_at`, `__typename` strings→`media_type` int, `display_url`→`image_versions2.candidates`, `edge_media_to_caption`→`caption.text`, `edge_sidecar_to_children`→`carousel_media`, `pinned_for_users`→`timeline_pinned_user_ids`). The parser detects and handles **both** shapes for forward/backward robustness. Carousel posts include `carousel_media` which provides all child images.
 
-`crawlee-python`'s `BrowserPool` provides the persistent, fingerprinted Chromium context. The `DefaultFingerprintGenerator` (via `browserforge`) produces an internally-consistent Chrome fingerprint (UA + viewport + locale + navigator props + headers) so the browser no longer presents the playwright/automation tells that IG blocks. The persistent context at `data/browser-data/` keeps cookies andlocalStorage across restarts. A `post_page_create_hook` injects a small stealth init script (`navigator.webdriver` removal, fake `chrome` object, etc.) to mask the remaining automation markers. Carousel posts include `edge_sidecar_to_children` which provides all child images.
+`crawlee-python`'s `BrowserPool` provides the persistent, fingerprinted Chromium context. The `DefaultFingerprintGenerator` (via `browserforge`) produces an internally-consistent Chrome fingerprint (UA + viewport + locale + navigator props + headers) so the browser no longer presents the playwright/automation tells that IG blocks. The persistent context at `data/browser-data/` keeps cookies and localStorage across restarts. A `post_page_create_hook` injects a small stealth init script (`navigator.webdriver` removal, fake `chrome` object, etc.) to mask the remaining automation markers. Carousel posts include `carousel_media` which provides all child images.
 
 ## Systemd deployment
 

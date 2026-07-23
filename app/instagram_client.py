@@ -79,6 +79,33 @@ LOGIN_SUBMIT_SELECTORS = (
     'button:has-text("Sign up")',
 )
 
+# Instagram intercepts flagged / automated sessions with interstitials that are
+# NOT the login form. If we only check for a login form we misreport these as
+# "session expired" or "timed out". Detect them so we can surface an accurate,
+# actionable error and stop trying to drive the (blocked) login form.
+CHALLENGE_URL_MARKERS = (
+    "/accounts/scraping_warning/",
+    "/accounts/challenge/",
+    "/challenge/",
+    "/accounts/checkpoint/",
+    "/suspicious/",
+    "/accounts/login/two_factor/",
+)
+
+# Buttons on IG interstitials we best-effort dismiss: cookie/consent dialogs,
+# the "we suspect automated behaviour" warning, and "save login info" prompts.
+INTERSTITIAL_DISMISS_TEXTS = (
+    "Dismiss",
+    "I understand",
+    "Continue",
+    "Accept",
+    "Allow all cookies",
+    "Allow cookies",
+    "Only allow essential cookies",
+    "Not now",
+    "Save info",
+)
+
 RETRY_BACKOFF_SECONDS = (5, 15, 30)
 RESPONSE_TIMEOUT_SECONDS = 20
 AUTH_PROBE_TIMEOUT_SECONDS = 20
@@ -199,6 +226,24 @@ async def login_form_present(page: Page) -> bool:
         return False
 
 
+def _is_challenge_url(url: str) -> bool:
+    """True if the URL is an Instagram challenge / anti-automation interstitial."""
+    return any(marker in (url or "") for marker in CHALLENGE_URL_MARKERS)
+
+
+async def _dismiss_interstitials(page: Page) -> None:
+    """Best-effort click of the first visible IG interstitial/dismiss button."""
+    for text in INTERSTITIAL_DISMISS_TEXTS:
+        try:
+            btn = page.locator(f'button:has-text("{text}")')
+            if await btn.count() > 0 and await btn.first.is_visible():
+                await btn.first.click()
+                await page.wait_for_timeout(1000)
+                return
+        except Exception:
+            continue
+
+
 async def _probe_logged_in(page: Page) -> bool:
     """Probe whether the persistent context still has a live Instagram session.
 
@@ -214,6 +259,9 @@ async def _probe_logged_in(page: Page) -> bool:
             wait_until="domcontentloaded",
         )
         await page.wait_for_timeout(2500)
+        await _dismiss_interstitials(page)
+        if _is_challenge_url(page.url):
+            return False
         return not await login_form_present(page)
     except Exception:
         logger.exception("Login probe failed")
@@ -230,6 +278,14 @@ async def _drive_login_form(page: Page, username: str, password: str) -> bool:
     is present (button OR input[type="submit"]).
     """
     try:
+        # A stale/expired session cookie can make IG bounce /accounts/login/
+        # to a challenge page that has no password field (so the login form
+        # "never appears"). Clear cookies first so the real form is served.
+        try:
+            await page.context.clear_cookies()
+        except Exception:
+            logger.debug("Could not clear cookies before login")
+
         await page.goto(
             "https://www.instagram.com/accounts/login/",
             timeout=AUTH_PROBE_TIMEOUT_SECONDS * 1000,
@@ -280,6 +336,13 @@ async def _drive_login_form(page: Page, username: str, password: str) -> bool:
         except PWTimeout:
             pass
         await page.wait_for_timeout(3000)
+        await _dismiss_interstitials(page)
+        if _is_challenge_url(page.url):
+            raise InstagramAuthError(
+                "Instagram flagged this login as automated "
+                f"({page.url}); log in manually via a real browser to clear "
+                "the checkpoint before automated access can resume."
+            )
         return await _probe_logged_in(page)
     except PWTimeout as exc:
         raise InstagramAPIError(f"Login form never appeared: {exc}") from exc
@@ -649,6 +712,18 @@ class InstagramClient:
             # domcontentloaded (sometimes observed on profile pages).
             if not captured_pages:
                 await asyncio.sleep(3.0)
+
+            if _is_challenge_url(page.url):
+                logger.warning(
+                    "Instagram is challenging the session for @%s (%s) — "
+                    "account flagged for automated behaviour",
+                    username, page.url,
+                )
+                raise InstagramAuthError(
+                    f"Instagram is challenging this session for @{username} "
+                    f"({page.url}); the account is flagged for automated "
+                    f"behaviour — log in manually to clear the checkpoint."
+                )
 
             if await login_form_present(page):
                 logger.warning(
